@@ -17,7 +17,7 @@ generate:
 
 # Linux CI
 
-VCLUSTER_VERSION := "v0.32.0"
+VCLUSTER_VERSION := "v0.37.7"
 K8S_VERSION      := "v1.32.0"
 KUBECONFIG_PATH  := env_var('HOME') + "/.kube/vcluster.yaml"
 

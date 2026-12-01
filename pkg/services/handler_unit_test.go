@@ -19,7 +19,7 @@ const (
 	testNamespace   = "c-m-abcde"
 	testSecretName  = "crt-token-default-token"
 	testToken       = "exampletokenexampletokenexampletokenexampletoken1234567"
-	testInsecureCmd = "curl --insecure -sfL https://rancher.example.com/v3/import/{token}_c-m-abcde.yaml | kubectl apply -f -"
+	testManifestURL = "https://rancher.example.com/v3/import/{token}_c-m-abcde.yaml"
 )
 
 // registrationTokenObject builds a cluster registration token with the given status fields.
@@ -57,15 +57,15 @@ func tokenSecret(data map[string][]byte) *corev1.Secret {
 	}
 }
 
-func TestResolveRegistrationCommandFromStatusToken(t *testing.T) {
+func TestResolveImportURLFromStatusToken(t *testing.T) {
 	handler := handlerWithSecrets(t)
 
 	token := registrationTokenObject(map[string]any{
-		"token":           testToken,
-		"insecureCommand": testInsecureCmd,
+		"token":       testToken,
+		"manifestUrl": testManifestURL,
 	})
 
-	command, err := handler.resolveRegistrationCommand(token)
+	command, err := handler.resolveImportURL(token)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -79,35 +79,35 @@ func TestResolveRegistrationCommandFromStatusToken(t *testing.T) {
 	}
 }
 
-func TestResolveRegistrationCommandFromTokenSecret(t *testing.T) {
+func TestResolveImportURLFromTokenSecret(t *testing.T) {
 	handler := handlerWithSecrets(t, tokenSecret(map[string][]byte{"token": []byte(testToken)}))
 
-	// rancher 2.15 and later leave status.token empty and reference a secret instead
+	// rancher 2.13.8, 2.14.4 and later leave status.token empty and reference a secret instead
 	token := registrationTokenObject(map[string]any{
 		"token":           "",
 		"tokenSecretName": testSecretName,
-		"insecureCommand": testInsecureCmd,
+		"manifestUrl":     testManifestURL,
 	})
 
-	command, err := handler.resolveRegistrationCommand(token)
+	command, err := handler.resolveImportURL(token)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	expected := strings.ReplaceAll(testInsecureCmd, tokenPlaceholder, testToken)
+	expected := strings.ReplaceAll(testManifestURL, tokenPlaceholder, testToken)
 	if command != expected {
 		t.Errorf("got %q, want %q", command, expected)
 	}
 }
 
-func TestResolveRegistrationCommandWithoutPlaceholder(t *testing.T) {
+func TestResolveImportURLWithoutPlaceholder(t *testing.T) {
 	handler := handlerWithSecrets(t)
 
-	command := strings.ReplaceAll(testInsecureCmd, tokenPlaceholder, testToken)
-	token := registrationTokenObject(map[string]any{"insecureCommand": command})
+	command := strings.ReplaceAll(testManifestURL, tokenPlaceholder, testToken)
+	token := registrationTokenObject(map[string]any{"manifestUrl": command})
 
-	// no token lookup should be needed, the command is already complete
-	got, err := handler.resolveRegistrationCommand(token)
+	// no token lookup should be needed, the url is already complete
+	got, err := handler.resolveImportURL(token)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -117,32 +117,32 @@ func TestResolveRegistrationCommandWithoutPlaceholder(t *testing.T) {
 	}
 }
 
-func TestResolveRegistrationCommandPending(t *testing.T) {
+func TestResolveImportURLPending(t *testing.T) {
 	tests := []struct {
 		name    string
 		status  map[string]any
 		secrets []*corev1.Secret
 	}{
 		{
-			name:   "no insecure command",
+			name:   "no manifest url",
 			status: map[string]any{"token": testToken},
 		},
 		{
 			name:   "no token and no token secret name",
-			status: map[string]any{"insecureCommand": testInsecureCmd},
+			status: map[string]any{"manifestUrl": testManifestURL},
 		},
 		{
 			name:   "token secret does not exist yet",
-			status: map[string]any{"tokenSecretName": testSecretName, "insecureCommand": testInsecureCmd},
+			status: map[string]any{"tokenSecretName": testSecretName, "manifestUrl": testManifestURL},
 		},
 		{
 			name:    "token secret has no token key",
-			status:  map[string]any{"tokenSecretName": testSecretName, "insecureCommand": testInsecureCmd},
+			status:  map[string]any{"tokenSecretName": testSecretName, "manifestUrl": testManifestURL},
 			secrets: []*corev1.Secret{tokenSecret(map[string][]byte{"expiresAt": []byte("2026-10-31T04:52:45Z")})},
 		},
 		{
 			name:    "token secret has a blank token",
-			status:  map[string]any{"tokenSecretName": testSecretName, "insecureCommand": testInsecureCmd},
+			status:  map[string]any{"tokenSecretName": testSecretName, "manifestUrl": testManifestURL},
 			secrets: []*corev1.Secret{tokenSecret(map[string][]byte{"token": []byte("  \n")})},
 		},
 	}
@@ -151,7 +151,7 @@ func TestResolveRegistrationCommandPending(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			handler := handlerWithSecrets(t, tt.secrets...)
 
-			command, err := handler.resolveRegistrationCommand(registrationTokenObject(tt.status))
+			command, err := handler.resolveImportURL(registrationTokenObject(tt.status))
 			if !errors.Is(err, ErrRancherResourcesPending) {
 				t.Errorf("got error %v, want ErrRancherResourcesPending", err)
 			}
@@ -201,16 +201,13 @@ func TestDecodeRegistrationTokenRejectsInvalidBase64(t *testing.T) {
 }
 
 func TestAgentInstallScript(t *testing.T) {
-	command := strings.ReplaceAll(testInsecureCmd, tokenPlaceholder, testToken)
-
-	script := agentInstallScript("10.43.0.10", command)
+	script := agentInstallScript("10.43.0.10")
 
 	for _, want := range []string{
 		"set -o pipefail",
 		"sed 's/localhost:8443/10.43.0.10:443/g'",
+		`curl --insecure -fL --show-error "$IMPORT_URL"`,
 		"kubectl --kubeconfig /tmp/vcluster-kc.yaml apply -f -",
-		"curl --insecure -fL --show-error",
-		testToken,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script does not contain %q:\n%s", want, script)
@@ -220,5 +217,10 @@ func TestAgentInstallScript(t *testing.T) {
 	// the silent curl flags must be gone, they hide http errors from the job log
 	if strings.Contains(script, "-sfL") {
 		t.Errorf("script still uses silent curl flags:\n%s", script)
+	}
+
+	// the import url embeds the registration token, so it must come from the environment
+	if strings.Contains(script, "/v3/import/") || strings.Contains(script, tokenPlaceholder) {
+		t.Errorf("script embeds the import url:\n%s", script)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1unstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -34,6 +35,11 @@ const tokenPlaceholder = "{token}"
 // importURLEnvVar is the environment variable the agent install job reads the import manifest URL
 // from. The value comes from a secret so the registration token is not written into the job spec.
 const importURLEnvVar = "IMPORT_URL"
+
+// agentInstallJobDeadlineSeconds bounds how long an agent install job may run. If the operator stops
+// between creating the job and creating its import url secret, the pod waits for the secret forever
+// and the job stays active. The deadline fails such a job so a later reconcile replaces it.
+const agentInstallJobDeadlineSeconds = int64(600)
 
 var (
 	ErrRancherResourcesPending   = errors.New("rancher resources pending")
@@ -55,7 +61,7 @@ type Handler struct {
 
 	Lock                      sync.RWMutex
 	ClusterUnstructuredClient unstructured.Client
-	ClusterClient             *kubernetes.Clientset
+	ClusterClient             kubernetes.Interface
 	ClusterName               string
 	Config                    config.Config
 
@@ -329,6 +335,20 @@ func agentInstallScript(clusterIP string) string {
 	return fmt.Sprintf(`set -o pipefail && cat /etc/config/config | sed 's/localhost:8443/%s:443/g' > /tmp/vcluster-kc.yaml && curl --insecure -fL --show-error "$%s" | kubectl --kubeconfig /tmp/vcluster-kc.yaml apply -f -`, clusterIP, importURLEnvVar)
 }
 
+// jobFailed reports whether the job failed, either through a failed pod or through a Failed
+// condition such as an exceeded active deadline.
+func jobFailed(job batchv1.Job) bool {
+	if job.Status.Failed > 0 {
+		return true
+	}
+	for _, c := range job.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Service, clusterRegistrationToken v1unstructured.Unstructured, isReady bool) error {
 	pods, err := h.ClusterClient.CoreV1().Pods(service.Namespace).List(h.Ctx, v1.ListOptions{LabelSelector: "app=cattle-cluster-agent"})
 	if err != nil {
@@ -351,7 +371,7 @@ func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Servic
 	}
 
 	for _, j := range jobs.Items {
-		if j.Status.Failed > 0 {
+		if jobFailed(j) {
 			logger.Info("rancher cluster agent install job failed, deleting it to retry", "jobName", j.Name)
 			// background propagation lets garbage collection remove the job's import url secret too
 			propagation := v1.DeletePropagationBackground
@@ -374,23 +394,12 @@ func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Servic
 		return err
 	}
 
-	logger.Info("creating secret holding the rancher import url for the agent install job")
-	importURLSecret, err := h.ClusterClient.CoreV1().Secrets(service.Namespace).Create(h.Ctx, &corev1.Secret{
-		ObjectMeta: v1.ObjectMeta{
-			GenerateName: "rancher-agent-install-",
-			Namespace:    service.Namespace,
-			Labels: map[string]string{
-				"vcluster.loft.sh/install-job": "true",
-			},
-		},
-		Type:       corev1.SecretTypeOpaque,
-		StringData: map[string]string{importURLEnvVar: importURL},
-	}, v1.CreateOptions{})
-	if err != nil {
-		return fmt.Errorf("failed to create import url secret for rancher agent install job: %w", err)
-	}
-
+	// The job is created before the secret it reads, so the secret can be created already owned by
+	// the job and garbage collection removes it on every path. The pod waits in
+	// CreateContainerConfigError until the secret exists.
+	importURLSecretName := "rancher-agent-install-" + utilrand.String(5)
 	deleteTTL := int32(0)
+	activeDeadline := agentInstallJobDeadlineSeconds
 
 	logger.Info("creating job to deploy rancher cluster agent in vCluster")
 	job := batchv1.Job{
@@ -423,7 +432,7 @@ func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Servic
 									Name: importURLEnvVar,
 									ValueFrom: &corev1.EnvVarSource{
 										SecretKeyRef: &corev1.SecretKeySelector{
-											LocalObjectReference: corev1.LocalObjectReference{Name: importURLSecret.Name},
+											LocalObjectReference: corev1.LocalObjectReference{Name: importURLSecretName},
 											Key:                  importURLEnvVar,
 										},
 									},
@@ -452,25 +461,38 @@ func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Servic
 				},
 			},
 			TTLSecondsAfterFinished: &deleteTTL,
+			ActiveDeadlineSeconds:   &activeDeadline,
 		},
 	}
 	err = h.ClusterUnstructuredClient.Client.Create(h.Ctx, &job)
 	if err != nil {
-		if delErr := h.ClusterClient.CoreV1().Secrets(service.Namespace).Delete(h.Ctx, importURLSecret.Name, v1.DeleteOptions{}); delErr != nil && !kerrors.IsNotFound(delErr) {
-			logger.Error(delErr, "failed to delete import url secret after job creation failed", "secretName", importURLSecret.Name)
-		}
 		return fmt.Errorf("failed to create job for deploying rancher agent in vCluster: %w", err)
 	}
 
-	// let garbage collection remove the import url secret together with the job
-	importURLSecret.OwnerReferences = append(importURLSecret.OwnerReferences, v1.OwnerReference{
-		APIVersion: "batch/v1",
-		Kind:       "Job",
-		Name:       job.Name,
-		UID:        job.UID,
-	})
-	if _, err := h.ClusterClient.CoreV1().Secrets(service.Namespace).Update(h.Ctx, importURLSecret, v1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("failed to set owner of import url secret %s to job %s: %w", importURLSecret.Name, job.Name, err)
+	logger.Info("creating secret holding the rancher import url for the agent install job", "secretName", importURLSecretName)
+	_, err = h.ClusterClient.CoreV1().Secrets(service.Namespace).Create(h.Ctx, &corev1.Secret{
+		ObjectMeta: v1.ObjectMeta{
+			Name:      importURLSecretName,
+			Namespace: service.Namespace,
+			Labels: map[string]string{
+				"vcluster.loft.sh/install-job": "true",
+			},
+			OwnerReferences: []v1.OwnerReference{{
+				APIVersion: "batch/v1",
+				Kind:       "Job",
+				Name:       job.Name,
+				UID:        job.UID,
+			}},
+		},
+		Type:       corev1.SecretTypeOpaque,
+		StringData: map[string]string{importURLEnvVar: importURL},
+	}, v1.CreateOptions{})
+	if err != nil {
+		// without its secret the job can never start, so remove it and let the next reconcile retry
+		if delErr := h.ClusterUnstructuredClient.Client.Delete(h.Ctx, &job, client.PropagationPolicy(v1.DeletePropagationBackground)); delErr != nil && !kerrors.IsNotFound(delErr) {
+			logger.Error(delErr, "failed to delete rancher agent install job after its import url secret could not be created", "jobName", job.Name)
+		}
+		return fmt.Errorf("failed to create import url secret for rancher agent install job: %w", err)
 	}
 
 	logger.Info("successfully deployed cluster for vCluster. Exiting...")

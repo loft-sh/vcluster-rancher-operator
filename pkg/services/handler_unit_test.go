@@ -3,15 +3,21 @@ package services
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/loft-sh/vcluster-rancher-operator/pkg/unstructured"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1unstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -222,5 +228,140 @@ func TestAgentInstallScript(t *testing.T) {
 	// the import url embeds the registration token, so it must come from the environment
 	if strings.Contains(script, "/v3/import/") || strings.Contains(script, tokenPlaceholder) {
 		t.Errorf("script embeds the import url:\n%s", script)
+	}
+}
+
+// agentInstallHandler builds a handler whose cluster clients start empty. The typed client and the
+// unstructured client are separate fakes, so secrets live in the first and jobs in the second.
+func agentInstallHandler(t *testing.T) (*Handler, *k8sfake.Clientset, client.Client) {
+	t.Helper()
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add corev1 to scheme: %v", err)
+	}
+	if err := batchv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add batchv1 to scheme: %v", err)
+	}
+
+	clusterClient := k8sfake.NewSimpleClientset()
+	jobClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	return &Handler{
+		Ctx:                       context.Background(),
+		ClusterClient:             clusterClient,
+		ClusterUnstructuredClient: unstructured.Client{Client: jobClient},
+	}, clusterClient, jobClient
+}
+
+func agentInstallService() *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-vcluster", Namespace: testNamespace},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.43.0.10"},
+	}
+}
+
+func TestEnsureAgentDeployedKeepsTokenOutOfJob(t *testing.T) {
+	handler, clusterClient, jobClient := agentInstallHandler(t)
+	token := registrationTokenObject(map[string]any{"token": testToken, "manifestUrl": testManifestURL})
+
+	if err := handler.ensureAgentDeployed(logr.Discard(), agentInstallService(), token, false); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	jobs := &batchv1.JobList{}
+	if err := jobClient.List(context.Background(), jobs); err != nil {
+		t.Fatalf("failed to list jobs: %v", err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("got %d jobs, want 1", len(jobs.Items))
+	}
+	job := jobs.Items[0]
+
+	spec, err := json.Marshal(job.Spec)
+	if err != nil {
+		t.Fatalf("failed to marshal job spec: %v", err)
+	}
+	if strings.Contains(string(spec), testToken) {
+		t.Errorf("job spec contains the registration token:\n%s", spec)
+	}
+
+	if job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != agentInstallJobDeadlineSeconds {
+		t.Errorf("got active deadline %v, want %d", job.Spec.ActiveDeadlineSeconds, agentInstallJobDeadlineSeconds)
+	}
+
+	env := job.Spec.Template.Spec.Containers[0].Env
+	if len(env) != 1 || env[0].Name != importURLEnvVar || env[0].ValueFrom == nil || env[0].ValueFrom.SecretKeyRef == nil {
+		t.Fatalf("job does not read %s from a secret: %+v", importURLEnvVar, env)
+	}
+	secretRef := env[0].ValueFrom.SecretKeyRef
+
+	secret, err := clusterClient.CoreV1().Secrets(testNamespace).Get(context.Background(), secretRef.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get import url secret %q referenced by the job: %v", secretRef.Name, err)
+	}
+
+	wantURL := strings.ReplaceAll(testManifestURL, tokenPlaceholder, testToken)
+	if got := secret.StringData[secretRef.Key]; got != wantURL {
+		t.Errorf("secret key %q holds %q, want %q", secretRef.Key, got, wantURL)
+	}
+
+	wantOwner := metav1.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID}
+	if len(secret.OwnerReferences) != 1 || secret.OwnerReferences[0] != wantOwner {
+		t.Errorf("got owner references %+v, want [%+v]", secret.OwnerReferences, wantOwner)
+	}
+}
+
+func TestEnsureAgentDeployedDeletesJobWhenSecretCreationFails(t *testing.T) {
+	handler, clusterClient, jobClient := agentInstallHandler(t)
+	clusterClient.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("secret create failed")
+	})
+	token := registrationTokenObject(map[string]any{"token": testToken, "manifestUrl": testManifestURL})
+
+	err := handler.ensureAgentDeployed(logr.Discard(), agentInstallService(), token, false)
+	if err == nil || !strings.Contains(err.Error(), "secret create failed") {
+		t.Fatalf("got error %v, want the secret creation error", err)
+	}
+
+	jobs := &batchv1.JobList{}
+	if err := jobClient.List(context.Background(), jobs); err != nil {
+		t.Fatalf("failed to list jobs: %v", err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Errorf("got %d jobs after the secret could not be created, want 0", len(jobs.Items))
+	}
+}
+
+func TestJobFailed(t *testing.T) {
+	tests := []struct {
+		name   string
+		status batchv1.JobStatus
+		want   bool
+	}{
+		{name: "active", status: batchv1.JobStatus{Active: 1}, want: false},
+		{name: "failed pod", status: batchv1.JobStatus{Failed: 1}, want: true},
+		{
+			name: "deadline exceeded",
+			status: batchv1.JobStatus{Active: 1, Conditions: []batchv1.JobCondition{
+				{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: batchv1.JobReasonDeadlineExceeded},
+			}},
+			want: true,
+		},
+		{
+			name: "failed condition not true",
+			status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{
+				{Type: batchv1.JobFailed, Status: corev1.ConditionFalse},
+			}},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := jobFailed(batchv1.Job{Status: tt.status}); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

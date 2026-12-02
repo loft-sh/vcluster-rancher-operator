@@ -21,6 +21,7 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1unstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -30,6 +31,15 @@ import (
 // tokenPlaceholder is the placeholder rancher leaves in a cluster registration token's status
 // commands in place of the actual token.
 const tokenPlaceholder = "{token}"
+
+// importURLEnvVar is the environment variable the agent install job reads the import manifest URL
+// from. The value comes from a secret so the registration token is not written into the job spec.
+const importURLEnvVar = "IMPORT_URL"
+
+// agentInstallJobDeadlineSeconds bounds how long an agent install job may run. If the operator stops
+// between creating the job and creating its import url secret, the pod waits for the secret forever
+// and the job stays active. The deadline fails such a job so a later reconcile replaces it.
+const agentInstallJobDeadlineSeconds = int64(600)
 
 var (
 	ErrRancherResourcesPending   = errors.New("rancher resources pending")
@@ -51,7 +61,7 @@ type Handler struct {
 
 	Lock                      sync.RWMutex
 	ClusterUnstructuredClient unstructured.Client
-	ClusterClient             *kubernetes.Clientset
+	ClusterClient             kubernetes.Interface
 	ClusterName               string
 	Config                    config.Config
 
@@ -242,24 +252,24 @@ func (h *Handler) getRancherResources(logger logr.Logger, service *corev1.Servic
 	return true, managementCluster, clusterRegistrationToken, nil
 }
 
-// resolveRegistrationCommand returns the cluster registration token's insecure command with the
-// token placeholder replaced by the actual registration token.
+// resolveImportURL returns the cluster registration token's import manifest URL with the token
+// placeholder replaced by the actual registration token.
 //
-// Rancher templates its status commands with tokenPlaceholder and, since Rancher 2.15, no longer
-// sets status.token. The token is stored in the secret referenced by status.tokenSecretName and the
-// placeholder is only substituted by Rancher's /v3 API, not on the resource itself. Reading
-// status.insecureCommand directly therefore yields a command that installs nothing.
+// Rancher templates its status commands and manifest URL with tokenPlaceholder and, since Rancher
+// 2.13.8 / 2.14.4, no longer sets status.token. The token is stored in the secret referenced by
+// status.tokenSecretName and the placeholder is only substituted by Rancher's /v3 API, not on the
+// resource itself. Reading status.manifestUrl directly therefore yields a URL that installs nothing.
 //
-// ErrRancherResourcesPending is returned when the command or the token is not available yet, so the
+// ErrRancherResourcesPending is returned when the URL or the token is not available yet, so the
 // caller retries instead of creating an install job that cannot succeed.
-func (h *Handler) resolveRegistrationCommand(clusterRegistrationToken v1unstructured.Unstructured) (string, error) {
-	command := unstructured.GetNested[string](clusterRegistrationToken.Object, "status", "insecureCommand")
-	if command == "" {
-		return "", fmt.Errorf("cluster registration token has no insecure command: %w", ErrRancherResourcesPending)
+func (h *Handler) resolveImportURL(clusterRegistrationToken v1unstructured.Unstructured) (string, error) {
+	importURL := unstructured.GetNested[string](clusterRegistrationToken.Object, "status", "manifestUrl")
+	if importURL == "" {
+		return "", fmt.Errorf("cluster registration token has no manifest url: %w", ErrRancherResourcesPending)
 	}
 
-	if !strings.Contains(command, tokenPlaceholder) {
-		return command, nil
+	if !strings.Contains(importURL, tokenPlaceholder) {
+		return importURL, nil
 	}
 
 	token, err := h.registrationToken(clusterRegistrationToken)
@@ -267,7 +277,7 @@ func (h *Handler) resolveRegistrationCommand(clusterRegistrationToken v1unstruct
 		return "", err
 	}
 
-	return strings.ReplaceAll(command, tokenPlaceholder, token), nil
+	return strings.ReplaceAll(importURL, tokenPlaceholder, token), nil
 }
 
 // registrationToken returns the value of the given cluster registration token, preferring
@@ -316,15 +326,27 @@ func decodeRegistrationToken(secret v1unstructured.Unstructured, secretName stri
 }
 
 // agentInstallScript renders the script that installs the rancher cluster agent inside the vCluster.
-// The generated kubeconfig targets the vCluster service in the host cluster, so the registration
-// command has to be pointed at it. curl keeps failing on HTTP errors but reports them instead of
-// staying silent, and pipefail makes a failing curl fail the script rather than letting kubectl
+// The generated kubeconfig targets the vCluster service in the host cluster. The import URL, which
+// embeds the registration token, is read from the importURLEnvVar environment variable so the token
+// never appears in the job or pod spec. curl keeps failing on HTTP errors but reports them instead
+// of staying silent, and pipefail makes a failing curl fail the script rather than letting kubectl
 // report the misleading "no objects passed to apply".
-func agentInstallScript(clusterIP, command string) string {
-	command = strings.Replace(command, "kubectl ", "kubectl --kubeconfig /tmp/vcluster-kc.yaml ", 1)
-	command = strings.Replace(command, "curl --insecure -sfL", "curl --insecure -fL --show-error", 1)
+func agentInstallScript(clusterIP string) string {
+	return fmt.Sprintf(`set -o pipefail && cat /etc/config/config | sed 's/localhost:8443/%s:443/g' > /tmp/vcluster-kc.yaml && curl --insecure -fL --show-error "$%s" | kubectl --kubeconfig /tmp/vcluster-kc.yaml apply -f -`, clusterIP, importURLEnvVar)
+}
 
-	return fmt.Sprintf("set -o pipefail && cat /etc/config/config | sed 's/localhost:8443/%s:443/g' > /tmp/vcluster-kc.yaml && %s", clusterIP, command)
+// jobFailed reports whether the job failed, either through a failed pod or through a Failed
+// condition such as an exceeded active deadline.
+func jobFailed(job batchv1.Job) bool {
+	if job.Status.Failed > 0 {
+		return true
+	}
+	for _, c := range job.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Service, clusterRegistrationToken v1unstructured.Unstructured, isReady bool) error {
@@ -349,9 +371,11 @@ func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Servic
 	}
 
 	for _, j := range jobs.Items {
-		if j.Status.Failed > 0 {
+		if jobFailed(j) {
 			logger.Info("rancher cluster agent install job failed, deleting it to retry", "jobName", j.Name)
-			err = h.ClusterClient.BatchV1().Jobs(service.Namespace).Delete(h.Ctx, j.Name, v1.DeleteOptions{})
+			// background propagation lets garbage collection remove the job's import url secret too
+			propagation := v1.DeletePropagationBackground
+			err = h.ClusterClient.BatchV1().Jobs(service.Namespace).Delete(h.Ctx, j.Name, v1.DeleteOptions{PropagationPolicy: &propagation})
 			if err != nil {
 				return fmt.Errorf("failed to delete failed rancher cluster agent install job: %w", err)
 			}
@@ -365,11 +389,17 @@ func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Servic
 		}
 	}
 
-	command, err := h.resolveRegistrationCommand(clusterRegistrationToken)
+	importURL, err := h.resolveImportURL(clusterRegistrationToken)
 	if err != nil {
 		return err
 	}
+
+	// The job is created before the secret it reads, so the secret can be created already owned by
+	// the job and garbage collection removes it on every path. The pod waits in
+	// CreateContainerConfigError until the secret exists.
+	importURLSecretName := "rancher-agent-install-" + utilrand.String(5)
 	deleteTTL := int32(0)
+	activeDeadline := agentInstallJobDeadlineSeconds
 
 	logger.Info("creating job to deploy rancher cluster agent in vCluster")
 	job := batchv1.Job{
@@ -395,7 +425,18 @@ func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Servic
 							Command:         []string{"/bin/bash"},
 							Args: []string{
 								"-c",
-								agentInstallScript(service.Spec.ClusterIP, command),
+								agentInstallScript(service.Spec.ClusterIP),
+							},
+							Env: []corev1.EnvVar{
+								{
+									Name: importURLEnvVar,
+									ValueFrom: &corev1.EnvVarSource{
+										SecretKeyRef: &corev1.SecretKeySelector{
+											LocalObjectReference: corev1.LocalObjectReference{Name: importURLSecretName},
+											Key:                  importURLEnvVar,
+										},
+									},
+								},
 							},
 							VolumeMounts: []corev1.VolumeMount{
 								{
@@ -420,11 +461,38 @@ func (h *Handler) ensureAgentDeployed(logger logr.Logger, service *corev1.Servic
 				},
 			},
 			TTLSecondsAfterFinished: &deleteTTL,
+			ActiveDeadlineSeconds:   &activeDeadline,
 		},
 	}
 	err = h.ClusterUnstructuredClient.Client.Create(h.Ctx, &job)
 	if err != nil {
 		return fmt.Errorf("failed to create job for deploying rancher agent in vCluster: %w", err)
+	}
+
+	logger.Info("creating secret holding the rancher import url for the agent install job", "secretName", importURLSecretName)
+	_, err = h.ClusterClient.CoreV1().Secrets(service.Namespace).Create(h.Ctx, &corev1.Secret{
+		ObjectMeta: v1.ObjectMeta{
+			Name:      importURLSecretName,
+			Namespace: service.Namespace,
+			Labels: map[string]string{
+				"vcluster.loft.sh/install-job": "true",
+			},
+			OwnerReferences: []v1.OwnerReference{{
+				APIVersion: "batch/v1",
+				Kind:       "Job",
+				Name:       job.Name,
+				UID:        job.UID,
+			}},
+		},
+		Type:       corev1.SecretTypeOpaque,
+		StringData: map[string]string{importURLEnvVar: importURL},
+	}, v1.CreateOptions{})
+	if err != nil {
+		// without its secret the job can never start, so remove it and let the next reconcile retry
+		if delErr := h.ClusterUnstructuredClient.Client.Delete(h.Ctx, &job, client.PropagationPolicy(v1.DeletePropagationBackground)); delErr != nil && !kerrors.IsNotFound(delErr) {
+			logger.Error(delErr, "failed to delete rancher agent install job after its import url secret could not be created", "jobName", job.Name)
+		}
+		return fmt.Errorf("failed to create import url secret for rancher agent install job: %w", err)
 	}
 
 	logger.Info("successfully deployed cluster for vCluster. Exiting...")
